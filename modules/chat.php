@@ -91,6 +91,7 @@ $profileImage = img_url($pic);
         .message { max-width: 70%; padding: 10px 15px; border-radius: 12px; font-size: 14px; position: relative; word-wrap: break-word; }
         .message.sent { background: var(--primary); color: white; align-self: flex-end; border-bottom-right-radius: 2px; }
         .message.received { background: white; color: var(--ink); align-self: flex-start; border-bottom-left-radius: 2px; border: 1px solid var(--line); }
+        .message.pending { opacity: 0.65; }
         .message-time { font-size: 10px; margin-top: 5px; opacity: 0.7; text-align: right; }
         .message.received .message-time { text-align: left; }
         .sender-name { font-size: 11px; font-weight: 700; margin-bottom: 3px; color: var(--muted); }
@@ -288,12 +289,24 @@ $profileImage = img_url($pic);
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
     <script>
+        const MY_ID = <?php echo (int)$_SESSION['user_id']; ?>;
+        const MAX_FILE_MB = 10;
+
         let activeContactId = null;
         let activeIsGroup = 0;
         let chatInterval = null;
         let contactInterval = null;
         let allContacts = [];
         let notificationModal = null;
+
+        // Message polling state
+        let lastMsgId = 0;
+        let pollCount = 0;
+        let loadingKey = null;
+        let lastContactsSig = '';
+        const pending = {}; // এখনো server এ save হয়নি এমন message (optimistic UI)
+
+        function chatKey() { return activeContactId ? (activeIsGroup ? 'g_' : 'u_') + activeContactId : null; }
 
         function toggleSidebar() {
             document.getElementById('sidebar').classList.toggle('active');
@@ -304,6 +317,7 @@ $profileImage = img_url($pic);
         // 🟢 Real-time Notification Logic
         // ==========================================
         async function loadNotificationCount() {
+            if (document.hidden) return;
             try {
                 const response = await fetch('../api/notifications.php?count=1');
                 const data = await response.json();
@@ -360,19 +374,24 @@ $profileImage = img_url($pic);
 
 
         // ==========================================
-        // Chat Logic (Preserved)
+        // Chat Logic
         // ==========================================
         async function loadContacts() {
+            if (document.hidden) return;
             try {
                 const res = await fetch('../api/chat.php?action=get_contacts');
                 const data = await res.json();
                 if (data.success) {
+                    // কিছু বদলায়নি হলে আবার render করার দরকার নেই (search ও reset হয় না)
+                    const sig = JSON.stringify(data.data);
+                    if (sig === lastContactsSig) return;
+                    lastContactsSig = sig;
+
                     allContacts = data.data;
-                    renderContacts(allContacts);
+                    filterContacts();
                     
                     if (activeContactId) {
-                        const activeUniqueId = (activeIsGroup ? 'g_' : 'u_') + activeContactId;
-                        document.getElementById('contact-' + activeUniqueId)?.classList.add('active');
+                        document.getElementById('contact-' + chatKey())?.classList.add('active');
                     }
                 }
             } catch (e) { console.error(e); }
@@ -394,9 +413,9 @@ $profileImage = img_url($pic);
                 if (c.profile_picture && !c.is_group) {
                     const isUrl = c.profile_picture.startsWith('http://') || c.profile_picture.startsWith('https://');
                     const imgSrc = isUrl ? c.profile_picture : '../' + c.profile_picture;
-                    avatarHtml = `<img src="${imgSrc}" style="width:40px;height:40px;border-radius:50%;object-fit:cover;">`;
+                    avatarHtml = `<img src="${escapeHTML(imgSrc)}" loading="lazy" style="width:40px;height:40px;border-radius:50%;object-fit:cover;">`;
                 } else {
-                    avatarHtml = `<div class="avatar" style="width:40px;height:40px;font-size:14px; ${c.is_group ? 'background: #8b5cf6;' : ''}">${c.initials}</div>`;
+                    avatarHtml = `<div class="avatar" style="width:40px;height:40px;font-size:14px; ${c.is_group ? 'background: #8b5cf6;' : ''}">${escapeHTML(c.initials)}</div>`;
                 }
 
                 if (c.is_group) {
@@ -406,7 +425,7 @@ $profileImage = img_url($pic);
                         statusHtml = '<span class="text-success" style="font-size:11px;font-weight:600;"><i class="fa-solid fa-circle" style="font-size:8px;"></i> Active now</span>';
                         dotHtml = '<span class="status-dot online"></span>';
                     } else {
-                        statusHtml = `<span class="text-muted" style="font-size:11px;">${c.last_seen}</span>`;
+                        statusHtml = `<span class="text-muted" style="font-size:11px;">${escapeHTML(c.last_seen)}</span>`;
                         dotHtml = '<span class="status-dot"></span>';
                     }
                 }
@@ -416,7 +435,7 @@ $profileImage = img_url($pic);
                     ${avatarHtml}
                     <div class="contact-info w-100">
                         <div class="d-flex justify-content-between align-items-center">
-                            <h6>${c.first_name} ${c.last_name} ${c.is_group ? '<i class="fa-solid fa-users ms-1" style="font-size:10px;"></i>' : ''}</h6>
+                            <h6>${escapeHTML(c.first_name)} ${escapeHTML(c.last_name)} ${c.is_group ? '<i class="fa-solid fa-users ms-1" style="font-size:10px;"></i>' : ''}</h6>
                             ${dotHtml}
                         </div>
                         ${statusHtml}
@@ -430,11 +449,14 @@ $profileImage = img_url($pic);
             const term = document.getElementById('searchContact').value.toLowerCase();
             const filtered = allContacts.filter(c => c.first_name.toLowerCase().includes(term) || (c.last_name && c.last_name.toLowerCase().includes(term)));
             renderContacts(filtered);
+            if (activeContactId) document.getElementById('contact-' + chatKey())?.classList.add('active');
         }
 
         async function openChat(uniqueId, contactId, isGroup) {
             activeContactId = contactId;
             activeIsGroup = isGroup;
+            lastMsgId = 0;
+            pollCount = 0;
             
             document.querySelectorAll('.contact-item').forEach(el => el.classList.remove('active'));
             document.getElementById('contact-' + uniqueId)?.classList.add('active');
@@ -446,15 +468,15 @@ $profileImage = img_url($pic);
             if (contact.profile_picture && !isGroup) {
                 const isUrl = contact.profile_picture.startsWith('http://') || contact.profile_picture.startsWith('https://');
                 const imgSrc = isUrl ? contact.profile_picture : '../' + contact.profile_picture;
-                avatarHtml = `<img src="${imgSrc}" style="width:35px;height:35px;border-radius:50%;object-fit:cover;">`;
+                avatarHtml = `<img src="${escapeHTML(imgSrc)}" style="width:35px;height:35px;border-radius:50%;object-fit:cover;">`;
             } else {
-                avatarHtml = `<div class="avatar" style="width:35px;height:35px;font-size:13px; ${isGroup ? 'background: #8b5cf6;' : ''}">${contact.initials}</div>`;
+                avatarHtml = `<div class="avatar" style="width:35px;height:35px;font-size:13px; ${isGroup ? 'background: #8b5cf6;' : ''}">${escapeHTML(contact.initials)}</div>`;
             }
 
             document.getElementById('chatArea').innerHTML = `
                 <div class="chat-header">
                     ${avatarHtml}
-                    <h6 class="m-0 fw-bold">${contact.first_name} ${contact.last_name}</h6>
+                    <h6 class="m-0 fw-bold">${escapeHTML(contact.first_name)} ${escapeHTML(contact.last_name)}</h6>
                 </div>
                 <div class="chat-messages" id="messageList">
                     <div class="text-center py-4 text-muted"><i class="fa-solid fa-spinner fa-spin"></i></div>
@@ -472,7 +494,7 @@ $profileImage = img_url($pic);
 
             loadMessages();
             if (chatInterval) clearInterval(chatInterval);
-            chatInterval = setInterval(loadMessages, 3000);
+            chatInterval = setInterval(() => { if (!document.hidden) loadMessages(); }, 3000);
         }
 
         function updateFileLabel() {
@@ -480,117 +502,233 @@ $profileImage = img_url($pic);
             document.getElementById('fileNamePreview').textContent = file ? file.name : '';
         }
 
-        async function loadMessages() {
-            if (!activeContactId) return;
-            try {
-                const res = await fetch(`../api/chat.php?action=get_messages&contact_id=${activeContactId}&is_group=${activeIsGroup}`);
-                const data = await res.json();
-                
-                if (data.success) {
-                    const list = document.getElementById('messageList');
-                    if (!list) return;
-                    
-                    if (data.messages.length === 0) {
-                        list.innerHTML = '<div class="text-center py-4 text-muted">No messages yet. Say hi!</div>';
-                        return;
-                    }
-
-                    list.innerHTML = data.messages.map(m => {
-                        const isMe = m.sender_id == <?php echo $_SESSION['user_id']; ?>;
-                        const time = new Date(m.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
-                        
-                        let fileHtml = '';
-                        if (m.attachment) {
-                            // 🟢 Cloudinary লিংক এবং লোকাল ফাইল হ্যান্ডেল করার লজিক
-                            let finalUrl = m.attachment;
-                            if (!finalUrl.startsWith('http://') && !finalUrl.startsWith('https://')) {
-                                finalUrl = '../' + finalUrl;
-                            }
-                            
-                            // URL থেকে এক্সটেনশন বের করা
-                            const cleanUrl = m.attachment.split('?')[0]; 
-                            const ext = cleanUrl.split('.').pop().toLowerCase();
-
-                            if(['jpg','png','jpeg','gif','webp'].includes(ext)) {
-                                fileHtml = `<a href="${finalUrl}" target="_blank"><img src="${finalUrl}" class="attachment-img"></a>`;
-                            } else {
-                                fileHtml = `<div class="attachment-box">
-                                    <i class="fa-solid fa-file fs-5"></i>
-                                    <a href="${finalUrl}" download="${m.file_name || 'Download File'}">${m.file_name || 'Download File'}</a>
-                                </div>`;
-                            }
-                        }
-
-                        return `
-                            <div class="message ${isMe ? 'sent' : 'received'}">
-                                ${!isMe && activeIsGroup ? `<div class="sender-name">${m.first_name}</div>` : ''}
-                                ${m.message ? m.message : ''}
-                                ${fileHtml}
-                                <div class="message-time">${time} ${isMe && m.is_read ? '<i class="fa-solid fa-check-double"></i>' : ''}</div>
-                            </div>
-                        `;
-                    }).join('');
-                    
-                    list.scrollTop = list.scrollHeight;
+        function renderMessage(m) {
+            const isMe = Number(m.sender_id) === MY_ID;
+            const time = new Date(m.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
+            
+            let fileHtml = '';
+            if (m.attachment) {
+                // 🟢 Cloudinary লিংক এবং লোকাল ফাইল হ্যান্ডেল করার লজিক
+                let finalUrl = m.attachment;
+                if (!finalUrl.startsWith('http://') && !finalUrl.startsWith('https://')) {
+                    finalUrl = '../' + finalUrl;
                 }
+                
+                // URL থেকে এক্সটেনশন বের করা
+                const cleanUrl = m.attachment.split('?')[0]; 
+                const ext = cleanUrl.split('.').pop().toLowerCase();
+                const safeUrl = escapeHTML(finalUrl);
+                const safeName = escapeHTML(m.file_name || 'Download File');
+
+                if(['jpg','png','jpeg','gif','webp'].includes(ext)) {
+                    fileHtml = `<a href="${safeUrl}" target="_blank"><img src="${safeUrl}" loading="lazy" class="attachment-img"></a>`;
+                } else {
+                    fileHtml = `<div class="attachment-box">
+                        <i class="fa-solid fa-file fs-5"></i>
+                        <a href="${safeUrl}" target="_blank" download="${safeName}">${safeName}</a>
+                    </div>`;
+                }
+            }
+
+            return `
+                <div class="message ${isMe ? 'sent' : 'received'}">
+                    ${!isMe && activeIsGroup ? `<div class="sender-name">${escapeHTML(m.first_name)}</div>` : ''}
+                    ${m.message ? escapeHTML(m.message).replace(/\n/g, '<br>') : ''}
+                    ${fileHtml}
+                    <div class="message-time">${time} ${isMe && Number(m.is_read) === 1 ? '<i class="fa-solid fa-check-double"></i>' : ''}</div>
+                </div>
+            `;
+        }
+
+        function pendingHtml(p) {
+            return `<div class="message sent pending">
+                ${p.text ? escapeHTML(p.text).replace(/\n/g, '<br>') : ''}
+                ${p.fileName ? `<div class="attachment-box"><i class="fa-solid fa-file fs-5"></i><span style="font-size:12px;font-weight:600;">${escapeHTML(p.fileName)}</span><span style="font-size:11px;margin-left:auto;">${escapeHTML(p.status || '')}</span></div>` : ''}
+                <div class="message-time"><i class="fa-regular fa-clock"></i> Sending...</div>
+            </div>`;
+        }
+
+        // এখনো পাঠানো শেষ হয়নি এমন message গুলো list এর শেষে দেখানো
+        function syncPending() {
+            const list = document.getElementById('messageList');
+            if (!list) return;
+            const nearBottom = (list.scrollHeight - list.scrollTop - list.clientHeight) < 80;
+            list.querySelectorAll('.message.pending').forEach(el => el.remove());
+            const key = chatKey();
+            let added = false;
+            Object.values(pending).forEach(p => {
+                if (p.key !== key) return;
+                list.querySelector('.no-msgs')?.remove();
+                list.insertAdjacentHTML('beforeend', pendingHtml(p));
+                added = true;
+            });
+            if (added && nearBottom) list.scrollTop = list.scrollHeight;
+        }
+
+        async function loadMessages(forceFull = false) {
+            if (!activeContactId) return;
+            const key = chatKey();
+            if (loadingKey === key) return; // আগের request এখনো চলছে
+            loadingKey = key;
+
+            // প্রতি ৫ম বার full refresh (read tick আপডেট হওয়ার জন্য), বাকি সময় শুধু নতুন message
+            pollCount++;
+            const full = forceFull || lastMsgId === 0 || (pollCount % 5 === 0);
+
+            try {
+                const url = `../api/chat.php?action=get_messages&contact_id=${activeContactId}&is_group=${activeIsGroup}` + (full ? '' : `&after_id=${lastMsgId}`);
+                const res = await fetch(url);
+                const data = await res.json();
+
+                if (key !== chatKey() || !data.success) return; // ইতিমধ্যে অন্য chat এ চলে গেছে
+
+                const list = document.getElementById('messageList');
+                if (!list) return;
+
+                const firstLoad = lastMsgId === 0;
+                const nearBottom = (list.scrollHeight - list.scrollTop - list.clientHeight) < 80;
+
+                if (full) {
+                    if (data.messages.length === 0) {
+                        list.innerHTML = '<div class="text-center py-4 text-muted no-msgs">No messages yet. Say hi!</div>';
+                        lastMsgId = 0;
+                    } else {
+                        list.innerHTML = data.messages.map(renderMessage).join('');
+                        lastMsgId = Math.max(...data.messages.map(m => Number(m.id)));
+                    }
+                } else if (data.messages.length > 0) {
+                    list.querySelector('.no-msgs')?.remove();
+                    list.insertAdjacentHTML('beforeend', data.messages.map(renderMessage).join(''));
+                    lastMsgId = Math.max(lastMsgId, ...data.messages.map(m => Number(m.id)));
+                }
+
+                syncPending();
+                if (firstLoad || nearBottom) list.scrollTop = list.scrollHeight;
             } catch (e) { console.error(e); }
+            finally { if (loadingKey === key) loadingKey = null; }
+        }
+
+        // ==========================================
+        // 🟢 ফাইল আপলোড: browser থেকে সরাসরি Cloudinary তে
+        // ==========================================
+        async function compressImage(file, maxDim = 1600, quality = 0.8) {
+            if (!file.type.startsWith('image/') || file.type === 'image/gif' || file.size < 400 * 1024) return file;
+            try {
+                const bitmap = await createImageBitmap(file);
+                const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+                const w = Math.round(bitmap.width * scale), h = Math.round(bitmap.height * scale);
+                const canvas = document.createElement('canvas');
+                canvas.width = w; canvas.height = h;
+                canvas.getContext('2d').drawImage(bitmap, 0, 0, w, h);
+                const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', quality));
+                if (!blob || blob.size >= file.size) return file;
+                return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+            } catch (e) { return file; }
+        }
+
+        async function uploadToCloudinaryDirect(file, onProgress) {
+            const sig = await (await fetch('../api/chat.php?action=sign_upload')).json();
+            if (!sig.success) throw new Error(sig.error || 'Signature failed');
+            const fd = new FormData();
+            fd.append('file', file);
+            fd.append('api_key', sig.api_key);
+            fd.append('timestamp', sig.timestamp);
+            fd.append('public_id', sig.public_id);
+            fd.append('signature', sig.signature);
+            return new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                xhr.open('POST', `https://api.cloudinary.com/v1_1/${sig.cloud_name}/auto/upload`);
+                xhr.upload.onprogress = e => { if (e.lengthComputable && onProgress) onProgress(Math.round(e.loaded / e.total * 100)); };
+                xhr.onload = () => {
+                    try {
+                        const r = JSON.parse(xhr.responseText);
+                        (xhr.status === 200 && r.secure_url) ? resolve(r.secure_url) : reject(new Error(r.error?.message || 'Upload failed'));
+                    } catch (err) { reject(err); }
+                };
+                xhr.onerror = () => reject(new Error('Network error'));
+                xhr.send(fd);
+            });
         }
 
         async function sendMessage() {
             const input = document.getElementById('messageInput');
             const fileInput = document.getElementById('chatFile');
             const text = input.value.trim();
-            const sendBtn = document.getElementById('sendBtn');
-            
-            if (!text && (!fileInput || !fileInput.files[0])) return;
+            let file = (fileInput && fileInput.files[0]) ? fileInput.files[0] : null;
 
-            sendBtn.disabled = true;
-            sendBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
-
-            const formData = new FormData();
-            formData.append('receiver_id', activeIsGroup ? 0 : activeContactId);
-            formData.append('conversation_id', activeIsGroup ? activeContactId : 0);
-            formData.append('is_group', activeIsGroup);
-            formData.append('message', text);
-            
-            if (fileInput && fileInput.files[0]) {
-                formData.append('file', fileInput.files[0]);
+            if (!text && !file) return;
+            if (file && file.size > MAX_FILE_MB * 1024 * 1024) {
+                alert(`File too large. Maximum ${MAX_FILE_MB} MB allowed.`);
+                return;
             }
 
+            // এই মুহূর্তের chat মনে রাখা (upload চলাকালীন user অন্য chat এ গেলেও ঠিক জায়গায় যাবে)
+            const cid = activeContactId, grp = activeIsGroup, key = chatKey();
+            const pid = 'p' + Date.now() + Math.random().toString(36).slice(2, 6);
+
+            pending[pid] = { key, text, fileName: file ? file.name : '', status: file ? 'Preparing...' : '' };
+
+            // input সঙ্গে সঙ্গে খালি, message সঙ্গে সঙ্গে দেখানো
             input.value = '';
             if (fileInput) fileInput.value = '';
             document.getElementById('fileNamePreview').textContent = '';
+            syncPending();
 
             try {
+                const formData = new FormData();
+                formData.append('receiver_id', grp ? 0 : cid);
+                formData.append('conversation_id', grp ? cid : 0);
+                formData.append('is_group', grp);
+                formData.append('message', text);
+
+                if (file) {
+                    file = await compressImage(file);
+                    pending[pid].status = '0%';
+                    syncPending();
+                    const url = await uploadToCloudinaryDirect(file, pct => {
+                        if (pending[pid]) { pending[pid].status = pct + '%'; syncPending(); }
+                    });
+                    formData.append('attachment_url', url);
+                    formData.append('file_name', file.name);
+                }
+
                 const res = await fetch('../api/chat.php', { method: 'POST', body: formData });
                 const resultText = await res.text();
-                try {
-                    const data = JSON.parse(resultText);
-                    if (data.success) {
-                        loadMessages(); 
-                        loadContacts(); 
-                    } else {
-                        alert('Failed to send: ' + (data.error || 'Unknown error'));
-                    }
-                } catch(parseError) {
+                let data;
+                try { data = JSON.parse(resultText); }
+                catch (parseError) {
                     console.error("Server returned invalid JSON:", resultText);
-                    alert('Server error. Please check console.');
+                    throw new Error('Server error. Please check console.');
                 }
-            } catch (e) { 
+                if (!data.success) throw new Error(data.error || 'Unknown error');
+
+                delete pending[pid];
+                if (key === chatKey()) await loadMessages();
+                syncPending();
+                lastContactsSig = ''; // contact list এর order বদলাতে পারে
+                loadContacts();
+            } catch (e) {
                 console.error(e);
-                alert('Network error occurred.');
-            } finally {
-                sendBtn.disabled = false;
-                sendBtn.innerHTML = '<i class="fa-solid fa-paper-plane"></i>';
+                delete pending[pid];
+                syncPending();
+                alert('Failed to send: ' + (e.message || 'Network error'));
+                // লেখা হারিয়ে না যায়
+                const inputNow = document.getElementById('messageInput');
+                if (inputNow && !inputNow.value && key === chatKey()) inputNow.value = text;
             }
         }
 
         document.addEventListener('DOMContentLoaded', () => {
             loadContacts();
-            contactInterval = setInterval(loadContacts, 5000);
+            contactInterval = setInterval(loadContacts, 10000);
 
             loadNotificationCount();
-            setInterval(loadNotificationCount, 5000);
+            setInterval(loadNotificationCount, 15000);
+
+            // tab এ ফিরে এলে সঙ্গে সঙ্গে আপডেট
+            document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) { loadContacts(); loadNotificationCount(); if (activeContactId) loadMessages(); }
+            });
         });
     </script>
 </body>
