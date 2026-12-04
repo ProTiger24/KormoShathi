@@ -6,6 +6,7 @@ if (!isset($_SESSION['user_id'])) {
 }
 
 require_once '../config/database.php';
+require_once '../config/helpers.php';
 date_default_timezone_set('Asia/Dhaka');
 
 $database = new Database();

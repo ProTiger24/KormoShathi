@@ -6,6 +6,7 @@ if (!isset($_SESSION['user_id']) || $_SESSION['user_type'] !== 'hr') {
 }
 
 require_once '../config/database.php';
+require_once '../config/helpers.php';
 $database = new Database();
 $db = $database->getConnection();
 $stmt = $db->prepare("SELECT first_name, last_name, profile_picture FROM users WHERE id = :id");

@@ -6,6 +6,7 @@ if (!isset($_SESSION['user_id']) || $_SESSION['user_type'] !== 'hr') {
 }
 
 require_once '../config/database.php';
+require_once '../config/helpers.php';
 $db = (new Database())->getConnection();
 
 $employee_id = $_GET['id'] ?? 0;

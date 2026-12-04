@@ -4,6 +4,7 @@ if (!isset($_SESSION['user_id']) || $_SESSION['user_type'] !== 'employee') {
     header('Location: ../login.php'); exit;
 }
 require_once '../config/database.php';
+require_once '../config/helpers.php';
 $database = new Database(); $db = $database->getConnection();
 $stmt = $db->prepare("SELECT first_name, last_name, profile_picture, position FROM users WHERE id = :id");
 $stmt->execute([':id' => $_SESSION['user_id']]); $user = $stmt->fetch(PDO::FETCH_ASSOC);

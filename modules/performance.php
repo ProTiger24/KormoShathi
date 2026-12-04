@@ -6,6 +6,7 @@ if (!isset($_SESSION['user_id'])) {
 }
 
 require_once '../config/database.php';
+require_once '../config/helpers.php';
 $database = new Database();
 $db = $database->getConnection();
 
