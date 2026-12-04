@@ -663,7 +663,7 @@ $position = $_SESSION['position'] ?? ($user['position'] ?? 'Employee');
             try {
                 const response = await fetch('../api/payroll.php', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payrollData) });
                 const result = await response.json(); alert(result.message);
-                if(result.success) { this.reset(); loadPayroll(); }
+                if(result.success) { this.reset(); limitToCurrentMonth(); loadPayroll(); }
             } catch(error) { alert('Error processing payroll'); } finally { submitBtn.innerHTML = originalText; submitBtn.disabled = false; }
         });
 
@@ -708,7 +708,20 @@ $position = $_SESSION['position'] ?? ($user['position'] ?? 'Employee');
         function downloadPayslip(id) { window.open(`../api/download-payslip.php?id=${id}`, '_blank'); }
         
         // Initialize
+        function limitToCurrentMonth() {
+            const now = new Date();
+            const fmt = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+            const first = new Date(now.getFullYear(), now.getMonth(), 1);
+            const last  = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+            const s = document.querySelector('input[name="period_start"]');
+            const e = document.querySelector('input[name="period_end"]');
+            [s, e].forEach(el => { if (el) { el.min = fmt(first); el.max = fmt(last); } });
+            if (s && !s.value) s.value = fmt(first);
+            if (e && !e.value) e.value = fmt(last);
+        }
+
         document.addEventListener('DOMContentLoaded', () => {
+            limitToCurrentMonth();
             loadPayroll();
             loadNotificationCount();
             setInterval(loadNotificationCount, 5000);
